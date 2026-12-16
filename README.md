@@ -1,0 +1,42 @@
+# definitely-not-gitea
+
+> Gitea wearing GitHub as a disguise to borrow its runners.
+
+This repository contains one GitHub Actions workflow. It lets a Gitea instance run Actions
+jobs on GitHub-hosted `ubuntu-24.04` VMs instead of on its own hardware.
+
+## What it does
+
+1. A Gitea job opts in with `runs-on: github-hosted`.
+2. A `workflow_job` webhook tells a bridge service on the Gitea host that the job is waiting.
+3. The bridge triggers this repository's workflow with the Gitea job id and attempt number.
+4. The workflow downloads `gitea-runner` 6.2.0, registers an ephemeral, instance-scoped
+   runner against the Gitea instance, runs exactly one job, and deregisters itself if it
+   never picked up a task.
+5. The job uses the Gitea instance's shared actions cache.
+
+## Repository secrets
+
+Set these under **Settings → Secrets and variables → Actions**:
+
+| Secret | Used for |
+|---|---|
+| `GITEA_URL` | Base URL of the Gitea instance, without a trailing slash |
+| `CACHE_URL` | Full URL of the shared actions cache, without a trailing slash |
+| `GITEA_ADMIN_TOKEN` | Minting runner registration tokens and deregistering unfetched runners |
+| `CACHE_SECRET` | Authenticating to the shared actions cache |
+
+## Notes
+
+- The workflow must stay on the default branch (`main`) and is only invoked via
+  `workflow_dispatch`.
+- The instance and cache URLs are not hard-coded: Gitea API calls and runner registration
+  use `GITEA_URL`, and the cache endpoint uses `CACHE_URL`.
+- The runner is instance-scoped: any repository on the Gitea instance that uses
+  `runs-on: github-hosted` can land a job on a GitHub VM through this repo.
+- Jobs run in host mode on the GitHub VM, so their steps can read `runner.yml` and the
+  cache secret. Treat any job that runs on this label as trusted with `CACHE_SECRET`.
+- Jobs can also reach `GITEA_ADMIN_TOKEN`: with passwordless `sudo` they can read the runner
+  process's memory or replace `/usr/bin/curl`/`jq` before the `if: always()` cleanup step
+  runs with the token in its env. Treat any job on this label as trusted with
+  `GITEA_ADMIN_TOKEN` too.

@@ -1,0 +1,129 @@
+name: gitea-runner
+
+run-name: gitea job ${{ inputs.gitea_job }}
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      gitea_attempt:
+        description: Gitea job run attempt from the webhook bridge
+        required: true
+        type: string
+      gitea_job:
+        description: Gitea job id from the webhook bridge
+        required: true
+        type: string
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Validate inputs
+        env:
+          GITEA_JOB: ${{ inputs.gitea_job }}
+          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+        run: |
+          for value in "$GITEA_JOB" "$GITEA_ATTEMPT"; do
+            case "$value" in
+              ''|*[!0-9]*)
+                echo "input is not a numeric string: $value" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Install gitea-runner
+        run: |
+          curl -fsSL -o gitea-runner-6.2.0-linux-amd64.xz \
+            https://gitea.com/gitea/runner/releases/download/v6.2.0/gitea-runner-6.2.0-linux-amd64.xz
+          printf '%s  %s\n' \
+            719db7aeb760b297c23087ebc2cc39270b5f2cbc941cbdcb47451bb12e7808d5 \
+            gitea-runner-6.2.0-linux-amd64.xz | sha256sum -c -
+          xz -d gitea-runner-6.2.0-linux-amd64.xz
+          sudo install -m 0755 gitea-runner-6.2.0-linux-amd64 /usr/local/bin/gitea-runner
+
+      - name: Write runner config
+        env:
+          CACHE_SECRET: ${{ secrets.CACHE_SECRET }}
+          CACHE_URL: ${{ secrets.CACHE_URL }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+        run: |
+          test -n "$GITEA_URL"
+          test -n "$CACHE_URL"
+          install -m 0600 /dev/null runner.yml
+          cat > runner.yml <<EOF
+          log:
+            level: info
+          runner:
+            timeout: 6h
+          cache:
+            external_server: "${CACHE_URL%/}"
+            external_secret: "$CACHE_SECRET"
+          EOF
+
+      - name: Register ephemeral runner
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_JOB: ${{ inputs.gitea_job }}
+          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+        run: |
+          token=$(curl -fsS -X POST \
+            -H "Authorization: token $GITEA_ADMIN_TOKEN" \
+            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" | jq -r '.token')
+          test -n "$token"
+          test "$token" != "null"
+          echo "::add-mask::$token"
+          gitea-runner -c runner.yml register --no-interactive --ephemeral \
+            --instance "${GITEA_URL%/}" \
+            --token "$token" \
+            --name "gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}" \
+            --labels github-hosted
+
+      - name: Run ephemeral runner
+        run: |
+          gitea-runner -c runner.yml daemon > daemon.log 2>&1 &
+          pid=$!
+          started=0
+          for _ in $(seq 1 60); do
+            if grep -q 'task started' daemon.log; then
+              started=1
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+          if [ "$started" = 0 ] && kill -0 "$pid" 2>/dev/null; then
+            # One last look before killing: a task can start between the poll
+            # and the kill.
+            if grep -q 'task started' daemon.log; then
+              started=1
+            else
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              tail -50 daemon.log >&2 || true
+              echo "runner did not pick up a task within 300s" >&2
+              exit 1
+            fi
+          fi
+          wait "$pid"
+
+      - name: Deregister unfetched runner
+        if: always()
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+        run: |
+          if [ -f .runner ]; then
+            id=$(jq -r '.id' .runner)
+            if [ -n "$id" ] && [ "$id" != "null" ]; then
+              curl -fsS -X DELETE \
+                -H "Authorization: token $GITEA_ADMIN_TOKEN" \
+                "${GITEA_URL%/}/api/v1/admin/actions/runners/$id"
+            fi
+          fi
