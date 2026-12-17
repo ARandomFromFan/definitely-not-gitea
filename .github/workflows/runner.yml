@@ -15,17 +15,31 @@ on:
         description: Gitea job id from the webhook bridge
         required: true
         type: string
+      gitea_label:
+        description: Gitea runner label to register
+        required: false
+        default: github-hosted
+        type: string
+      runner_os:
+        description: GitHub runner OS label (ubuntu-24.04, windows-latest or macos-latest)
+        required: false
+        default: ubuntu-24.04
+        type: string
 
 jobs:
   run:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner_os }}
     timeout-minutes: 360
     steps:
       - name: Validate inputs
+        shell: bash
         env:
           GITEA_JOB: ${{ inputs.gitea_job }}
           GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
+          TARGET_RUNNER_OS: ${{ inputs.runner_os }}
         run: |
+          set -euo pipefail
           for value in "$GITEA_JOB" "$GITEA_ATTEMPT"; do
             case "$value" in
               ''|*[!0-9]*)
@@ -34,26 +48,80 @@ jobs:
                 ;;
             esac
           done
+          case "$TARGET_RUNNER_OS" in
+            ubuntu-24.04|windows-latest|macos-latest) ;;
+            *)
+              echo "unsupported runner_os: $TARGET_RUNNER_OS" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$GITEA_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid gitea_label: $GITEA_LABEL" >&2
+            exit 1
+          fi
 
-      - name: Install gitea-runner
+      - name: Install gitea-runner (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
           curl -fsSL -o gitea-runner-6.2.0-linux-amd64.xz \
             https://gitea.com/gitea/runner/releases/download/v6.2.0/gitea-runner-6.2.0-linux-amd64.xz
           printf '%s  %s\n' \
             719db7aeb760b297c23087ebc2cc39270b5f2cbc941cbdcb47451bb12e7808d5 \
             gitea-runner-6.2.0-linux-amd64.xz | sha256sum -c -
           xz -d gitea-runner-6.2.0-linux-amd64.xz
-          sudo install -m 0755 gitea-runner-6.2.0-linux-amd64 /usr/local/bin/gitea-runner
+          install -m 0755 gitea-runner-6.2.0-linux-amd64 "$bin/gitea-runner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install gitea-runner (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o gitea-runner-6.2.0-darwin-arm64 \
+            https://gitea.com/gitea/runner/releases/download/v6.2.0/gitea-runner-6.2.0-darwin-arm64
+          sum=$(shasum -a 256 gitea-runner-6.2.0-darwin-arm64 | awk '{print $1}')
+          if [ "$sum" != "90e480851a52d87d94a35aa1c5f0c2b387e64c2992cba324286d99929fdc0f06" ]; then
+            echo "checksum mismatch: $sum" >&2
+            exit 1
+          fi
+          install -m 0755 gitea-runner-6.2.0-darwin-arm64 "$bin/gitea-runner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install gitea-runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $file = 'gitea-runner-6.2.0-windows-amd64.exe'
+          Invoke-WebRequest -Uri "https://gitea.com/gitea/runner/releases/download/v6.2.0/$file" -OutFile $file
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+          if ($hash -ne '12c353cd3ecd312679af5ecaab75b6757c43995df909655882e96631bb2a8489') {
+            Write-Error "checksum mismatch: $hash"
+            exit 1
+          }
+          $bin = Join-Path $env:RUNNER_TEMP 'bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Move-Item -Force $file (Join-Path $bin 'gitea-runner.exe')
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Write runner config
+        shell: bash
         env:
           CACHE_SECRET: ${{ secrets.CACHE_SECRET }}
           CACHE_URL: ${{ secrets.CACHE_URL }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
         run: |
+          set -euo pipefail
           test -n "$GITEA_URL"
           test -n "$CACHE_URL"
-          install -m 0600 /dev/null runner.yml
+          umask 077
           cat > runner.yml <<EOF
           log:
             level: info
@@ -65,15 +133,20 @@ jobs:
           EOF
 
       - name: Register ephemeral runner
+        if: runner.os != 'Windows'
+        shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
           GITEA_JOB: ${{ inputs.gitea_job }}
           GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
         run: |
+          set -euo pipefail
           token=$(curl -fsS -X POST \
             -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" | jq -r '.token')
+            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" \
+            | jq -r '.token')
           test -n "$token"
           test "$token" != "null"
           echo "::add-mask::$token"
@@ -81,9 +154,38 @@ jobs:
             --instance "${GITEA_URL%/}" \
             --token "$token" \
             --name "gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}" \
-            --labels github-hosted
+            --labels "$GITEA_LABEL"
+
+      - name: Register ephemeral runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_JOB: ${{ inputs.gitea_job }}
+          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = $env:GITEA_URL.TrimEnd('/')
+          $token = (Invoke-RestMethod -Method Post `
+            -Uri "$base/api/v1/admin/actions/runners/registration-token" `
+            -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }).token
+          if (-not $token -or $token -eq 'null') {
+            Write-Error 'no registration token'
+            exit 1
+          }
+          Write-Host "::add-mask::$token"
+          & gitea-runner -c runner.yml register --no-interactive --ephemeral `
+            --instance $base `
+            --token $token `
+            --name "gitea-$($env:GITEA_JOB)-$($env:GITEA_ATTEMPT)-$($env:GITHUB_RUN_ID)" `
+            --labels $env:GITEA_LABEL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run ephemeral runner
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           gitea-runner -c runner.yml daemon > daemon.log 2>&1 &
           pid=$!
@@ -113,8 +215,48 @@ jobs:
           fi
           wait "$pid"
 
+      - name: Run ephemeral runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Start-Process -FilePath 'gitea-runner' `
+            -ArgumentList @('-c', 'runner.yml', 'daemon') `
+            -RedirectStandardOutput daemon.log -RedirectStandardError daemon.err `
+            -PassThru -NoNewWindow
+          $started = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            $out = (Get-Content daemon.log -Raw -ErrorAction SilentlyContinue) + (Get-Content daemon.err -Raw -ErrorAction SilentlyContinue)
+            if ($out -match 'task started') {
+              $started = $true
+              break
+            }
+            if ($p.HasExited) {
+              break
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $started) {
+            $out = (Get-Content daemon.log -Raw -ErrorAction SilentlyContinue) + (Get-Content daemon.err -Raw -ErrorAction SilentlyContinue)
+            if ($out -match 'task started') {
+              $started = $true
+            }
+          }
+          if (-not $started -and -not $p.HasExited) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Write-Host $out
+            Write-Error 'runner did not pick up a task within 300s'
+            exit 1
+          }
+          if (-not $started) {
+            Write-Host $out
+          }
+          $p.WaitForExit()
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
       - name: Deregister unfetched runner
-        if: always()
+        if: always() && runner.os != 'Windows'
+        shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
@@ -127,3 +269,20 @@ jobs:
                 "${GITEA_URL%/}/api/v1/admin/actions/runners/$id"
             fi
           fi
+
+      - name: Deregister unfetched runner (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+        run: |
+          if (Test-Path .runner) {
+            $id = (Get-Content .runner -Raw | ConvertFrom-Json).id
+            if ($id) {
+              $base = $env:GITEA_URL.TrimEnd('/')
+              Invoke-RestMethod -Method Delete `
+                -Uri "$base/api/v1/admin/actions/runners/$id" `
+                -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }
+            }
+          }
