@@ -15,17 +15,32 @@ on:
         description: Gitea job id from the webhook bridge
         required: true
         type: string
+      gitea_label:
+        description: Gitea runner label to register
+        required: false
+        default: github-hosted
+        type: string
+      runner_os:
+        description: GitHub runner OS label (ubuntu-24.04, windows-latest or macos-latest)
+        required: false
+        default: ubuntu-24.04
+        type: string
 
 jobs:
   run:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ contains(fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]'), inputs.runner_os) && inputs.runner_os || 'ubuntu-24.04' }}
     timeout-minutes: 360
     steps:
       - name: Validate inputs
+        id: validate
+        shell: bash
         env:
           GITEA_JOB: ${{ inputs.gitea_job }}
           GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
+          TARGET_RUNNER_OS: ${{ inputs.runner_os }}
         run: |
+          set -euo pipefail
           for value in "$GITEA_JOB" "$GITEA_ATTEMPT"; do
             case "$value" in
               ''|*[!0-9]*)
@@ -34,26 +49,80 @@ jobs:
                 ;;
             esac
           done
+          case "$TARGET_RUNNER_OS" in
+            ubuntu-24.04|windows-latest|macos-latest) ;;
+            *)
+              echo "unsupported runner_os: $TARGET_RUNNER_OS" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$GITEA_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid gitea_label: $GITEA_LABEL" >&2
+            exit 1
+          fi
 
-      - name: Install gitea-runner
+      - name: Install gitea-runner (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
           curl -fsSL -o gitea-runner-6.2.0-linux-amd64.xz \
             https://gitea.com/gitea/runner/releases/download/v6.2.0/gitea-runner-6.2.0-linux-amd64.xz
           printf '%s  %s\n' \
             719db7aeb760b297c23087ebc2cc39270b5f2cbc941cbdcb47451bb12e7808d5 \
             gitea-runner-6.2.0-linux-amd64.xz | sha256sum -c -
           xz -d gitea-runner-6.2.0-linux-amd64.xz
-          sudo install -m 0755 gitea-runner-6.2.0-linux-amd64 /usr/local/bin/gitea-runner
+          install -m 0755 gitea-runner-6.2.0-linux-amd64 "$bin/gitea-runner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install gitea-runner (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o gitea-runner-6.2.0-darwin-arm64 \
+            https://gitea.com/gitea/runner/releases/download/v6.2.0/gitea-runner-6.2.0-darwin-arm64
+          sum=$(shasum -a 256 gitea-runner-6.2.0-darwin-arm64 | awk '{print $1}')
+          if [ "$sum" != "90e480851a52d87d94a35aa1c5f0c2b387e64c2992cba324286d99929fdc0f06" ]; then
+            echo "checksum mismatch: $sum" >&2
+            exit 1
+          fi
+          install -m 0755 gitea-runner-6.2.0-darwin-arm64 "$bin/gitea-runner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install gitea-runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $file = 'gitea-runner-6.2.0-windows-amd64.exe'
+          Invoke-WebRequest -Uri "https://gitea.com/gitea/runner/releases/download/v6.2.0/$file" -OutFile $file
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+          if ($hash -ne '12c353cd3ecd312679af5ecaab75b6757c43995df909655882e96631bb2a8489') {
+            Write-Error "checksum mismatch: $hash"
+            exit 1
+          }
+          $bin = Join-Path $env:RUNNER_TEMP 'bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Move-Item -Force $file (Join-Path $bin 'gitea-runner.exe')
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Write runner config
+        shell: bash
         env:
           CACHE_SECRET: ${{ secrets.CACHE_SECRET }}
           CACHE_URL: ${{ secrets.CACHE_URL }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
         run: |
+          set -euo pipefail
           test -n "$GITEA_URL"
           test -n "$CACHE_URL"
-          install -m 0600 /dev/null runner.yml
+          umask 077
           cat > runner.yml <<EOF
           log:
             level: info
@@ -63,17 +132,32 @@ jobs:
             external_server: "${CACHE_URL%/}"
             external_secret: "$CACHE_SECRET"
           EOF
+          chmod 600 runner.yml || true
+
+      - name: Restrict runner config ACL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          & icacls.exe runner.yml /inheritance:r /grant:r "${me}:F"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Register ephemeral runner
+        if: runner.os != 'Windows'
+        shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
           GITEA_JOB: ${{ inputs.gitea_job }}
           GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
         run: |
+          set -euo pipefail
           token=$(curl -fsS -X POST \
             -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" | jq -r '.token')
+            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" \
+            | jq -r '.token')
           test -n "$token"
           test "$token" != "null"
           echo "::add-mask::$token"
@@ -81,9 +165,38 @@ jobs:
             --instance "${GITEA_URL%/}" \
             --token "$token" \
             --name "gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}" \
-            --labels github-hosted
+            --labels "$GITEA_LABEL"
+
+      - name: Register ephemeral runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_JOB: ${{ inputs.gitea_job }}
+          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = $env:GITEA_URL.TrimEnd('/')
+          $token = (Invoke-RestMethod -Method Post `
+            -Uri "$base/api/v1/admin/actions/runners/registration-token" `
+            -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }).token
+          if (-not $token -or $token -eq 'null') {
+            Write-Error 'no registration token'
+            exit 1
+          }
+          Write-Host "::add-mask::$token"
+          & gitea-runner -c runner.yml register --no-interactive --ephemeral `
+            --instance $base `
+            --token $token `
+            --name "gitea-$($env:GITEA_JOB)-$($env:GITEA_ATTEMPT)-$($env:GITHUB_RUN_ID)" `
+            --labels $env:GITEA_LABEL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run ephemeral runner
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           gitea-runner -c runner.yml daemon > daemon.log 2>&1 &
           pid=$!
@@ -113,8 +226,124 @@ jobs:
           fi
           wait "$pid"
 
+      - name: Run ephemeral runner (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Step-DaemonOutput {
+            param(
+              [System.IO.StreamReader[]]$streams,
+              [System.Threading.Tasks.Task[]]$tasks,
+              [System.IO.StreamWriter]$log,
+              [int]$timeoutMs
+            )
+            $active = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+            foreach ($task in $tasks) {
+              if ($null -ne $task) {
+                $active.Add($task)
+              }
+            }
+            if ($active.Count -eq 0) {
+              return 'closed'
+            }
+            $index = [System.Threading.Tasks.Task]::WaitAny($active.ToArray(), $timeoutMs)
+            if ($index -lt 0) {
+              return 'idle'
+            }
+            $done = $active[$index]
+            if ([Object]::ReferenceEquals($done, $tasks[0])) {
+              $slot = 0
+            } else {
+              $slot = 1
+            }
+            $line = $done.Result
+            if ($null -eq $line) {
+              $tasks[$slot] = $null
+              return 'eof'
+            }
+            $log.WriteLine($line)
+            $log.Flush()
+            $tasks[$slot] = $streams[$slot].ReadLineAsync()
+            if ($line -match 'task started') {
+              return 'started'
+            }
+            return 'line'
+          }
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = 'gitea-runner'
+          $psi.ArgumentList.Add('-c')
+          $psi.ArgumentList.Add('runner.yml')
+          $psi.ArgumentList.Add('daemon')
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.WorkingDirectory = $PWD.Path
+          $p = [System.Diagnostics.Process]::Start($psi)
+          $logPath = Join-Path $PWD.Path 'daemon.log'
+          $log = [System.IO.StreamWriter]::new($logPath, $false, [System.Text.UTF8Encoding]::new($false))
+          $started = $false
+          $code = 1
+          try {
+            $streams = [System.IO.StreamReader[]]@($p.StandardOutput, $p.StandardError)
+            $tasks = [System.Threading.Tasks.Task[]]@($streams[0].ReadLineAsync(), $streams[1].ReadLineAsync())
+            $deadline = [DateTime]::UtcNow.AddSeconds(300)
+            while ($true) {
+              $state = Step-DaemonOutput -streams $streams -tasks $tasks -log $log -timeoutMs 500
+              if ($state -eq 'started') {
+                $started = $true
+              }
+              if ($state -eq 'closed') {
+                Start-Sleep -Milliseconds 500
+              }
+              if ($p.HasExited) {
+                $drainDeadline = [DateTime]::UtcNow.AddSeconds(2)
+                while ([DateTime]::UtcNow -lt $drainDeadline) {
+                  $drainState = Step-DaemonOutput -streams $streams -tasks $tasks -log $log -timeoutMs 100
+                  if ($drainState -eq 'started') {
+                    $started = $true
+                  }
+                  if ($drainState -eq 'closed') {
+                    break
+                  }
+                }
+                break
+              }
+              if (-not $started -and [DateTime]::UtcNow -ge $deadline) {
+                try {
+                  $p.Kill($true)
+                } catch {
+                }
+                $p.WaitForExit()
+                $log.Flush()
+                $log.Dispose()
+                $log = $null
+                Get-Content -LiteralPath $logPath -Tail 50
+                Write-Error 'runner did not pick up a task within 300s'
+                exit 1
+              }
+            }
+            $p.WaitForExit()
+            $code = $p.ExitCode
+          } finally {
+            if ($null -ne $log) {
+              $log.Dispose()
+            }
+            if ($null -ne $p) {
+              $p.Dispose()
+            }
+          }
+          if (-not $started) {
+            Get-Content -LiteralPath $logPath -Tail 50
+          }
+          if ($code -ne 0) {
+            exit $code
+          }
       - name: Deregister unfetched runner
-        if: always()
+        if: always() && steps.validate.outcome == 'success' && runner.os != 'Windows'
+        shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
@@ -127,3 +356,20 @@ jobs:
                 "${GITEA_URL%/}/api/v1/admin/actions/runners/$id"
             fi
           fi
+
+      - name: Deregister unfetched runner (Windows)
+        if: always() && steps.validate.outcome == 'success' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+        run: |
+          if (Test-Path .runner) {
+            $id = (Get-Content .runner -Raw | ConvertFrom-Json).id
+            if ($id) {
+              $base = $env:GITEA_URL.TrimEnd('/')
+              Invoke-RestMethod -Method Delete `
+                -Uri "$base/api/v1/admin/actions/runners/$id" `
+                -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }
+            }
+          }
