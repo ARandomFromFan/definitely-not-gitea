@@ -231,6 +231,47 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
+          function Step-DaemonOutput {
+            param(
+              [System.IO.StreamReader[]]$streams,
+              [System.Threading.Tasks.Task[]]$tasks,
+              [System.IO.StreamWriter]$log,
+              [int]$timeoutMs
+            )
+            $active = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+            foreach ($task in $tasks) {
+              if ($null -ne $task) {
+                $active.Add($task)
+              }
+            }
+            if ($active.Count -eq 0) {
+              return 'closed'
+            }
+            $index = [System.Threading.Tasks.Task]::WaitAny($active.ToArray(), $timeoutMs)
+            if ($index -lt 0) {
+              return 'idle'
+            }
+            $done = $active[$index]
+            if ([Object]::ReferenceEquals($done, $tasks[0])) {
+              $slot = 0
+            } else {
+              $slot = 1
+            }
+            $line = $done.Result
+            if ($null -eq $line) {
+              $tasks[$slot] = $null
+              return 'eof'
+            }
+            $log.WriteLine($line)
+            $log.Flush()
+            $tasks[$slot] = $streams[$slot].ReadLineAsync()
+            if ($line -match 'task started') {
+              return 'started'
+            }
+            return 'line'
+          }
+
           $psi = [System.Diagnostics.ProcessStartInfo]::new()
           $psi.FileName = 'gitea-runner'
           $psi.ArgumentList.Add('-c')
@@ -246,62 +287,26 @@ jobs:
           $started = $false
           $code = 1
           try {
-            $outTask = $p.StandardOutput.ReadLineAsync()
-            $errTask = $p.StandardError.ReadLineAsync()
-            $waitList = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
-            $waitList.Add($outTask)
-            $waitList.Add($errTask)
+            $streams = [System.IO.StreamReader[]]@($p.StandardOutput, $p.StandardError)
+            $tasks = [System.Threading.Tasks.Task[]]@($streams[0].ReadLineAsync(), $streams[1].ReadLineAsync())
             $deadline = [DateTime]::UtcNow.AddSeconds(300)
             while ($true) {
-              if ($waitList.Count -gt 0) {
-                $index = [System.Threading.Tasks.Task]::WaitAny($waitList.ToArray(), 500)
-                if ($index -ge 0) {
-                  $task = $waitList[$index]
-                  $line = $task.Result
-                  if ($null -eq $line) {
-                    $waitList.RemoveAt($index)
-                  } else {
-                    $log.WriteLine($line)
-                    $log.Flush()
-                    if ($line -match 'task started') {
-                      $started = $true
-                    }
-                    if ($task -eq $outTask) {
-                      $outTask = $p.StandardOutput.ReadLineAsync()
-                      $waitList[$index] = $outTask
-                    } else {
-                      $errTask = $p.StandardError.ReadLineAsync()
-                      $waitList[$index] = $errTask
-                    }
-                  }
-                }
-              } else {
+              $state = Step-DaemonOutput -streams $streams -tasks $tasks -log $log -timeoutMs 500
+              if ($state -eq 'started') {
+                $started = $true
+              }
+              if ($state -eq 'closed') {
                 Start-Sleep -Milliseconds 500
               }
               if ($p.HasExited) {
                 $drainDeadline = [DateTime]::UtcNow.AddSeconds(2)
-                while ($waitList.Count -gt 0 -and [DateTime]::UtcNow -lt $drainDeadline) {
-                  $index = [System.Threading.Tasks.Task]::WaitAny($waitList.ToArray(), 100)
-                  if ($index -lt 0) {
-                    continue
+                while ([DateTime]::UtcNow -lt $drainDeadline) {
+                  $drainState = Step-DaemonOutput -streams $streams -tasks $tasks -log $log -timeoutMs 100
+                  if ($drainState -eq 'started') {
+                    $started = $true
                   }
-                  $task = $waitList[$index]
-                  $line = $task.Result
-                  if ($null -eq $line) {
-                    $waitList.RemoveAt($index)
-                  } else {
-                    $log.WriteLine($line)
-                    $log.Flush()
-                    if ($line -match 'task started') {
-                      $started = $true
-                    }
-                    if ($task -eq $outTask) {
-                      $outTask = $p.StandardOutput.ReadLineAsync()
-                      $waitList[$index] = $outTask
-                    } else {
-                      $errTask = $p.StandardError.ReadLineAsync()
-                      $waitList[$index] = $errTask
-                    }
+                  if ($drainState -eq 'closed') {
+                    break
                   }
                 }
                 break
@@ -336,7 +341,6 @@ jobs:
           if ($code -ne 0) {
             exit $code
           }
-
       - name: Deregister unfetched runner
         if: always() && steps.validate.outcome == 'success' && runner.os != 'Windows'
         shell: bash
