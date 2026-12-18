@@ -28,10 +28,11 @@ on:
 
 jobs:
   run:
-    runs-on: ${{ inputs.runner_os }}
+    runs-on: ${{ contains(fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]'), inputs.runner_os) && inputs.runner_os || 'ubuntu-24.04' }}
     timeout-minutes: 360
     steps:
       - name: Validate inputs
+        id: validate
         shell: bash
         env:
           GITEA_JOB: ${{ inputs.gitea_job }}
@@ -131,6 +132,16 @@ jobs:
             external_server: "${CACHE_URL%/}"
             external_secret: "$CACHE_SECRET"
           EOF
+          chmod 600 runner.yml || true
+
+      - name: Restrict runner config ACL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          & icacls.exe runner.yml /inheritance:r /grant:r "${me}:F"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Register ephemeral runner
         if: runner.os != 'Windows'
@@ -220,42 +231,114 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $p = Start-Process -FilePath 'gitea-runner' `
-            -ArgumentList @('-c', 'runner.yml', 'daemon') `
-            -RedirectStandardOutput daemon.log -RedirectStandardError daemon.err `
-            -PassThru -NoNewWindow
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = 'gitea-runner'
+          $psi.ArgumentList.Add('-c')
+          $psi.ArgumentList.Add('runner.yml')
+          $psi.ArgumentList.Add('daemon')
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.WorkingDirectory = $PWD.Path
+          $p = [System.Diagnostics.Process]::Start($psi)
+          $logPath = Join-Path $PWD.Path 'daemon.log'
+          $log = [System.IO.StreamWriter]::new($logPath, $false, [System.Text.UTF8Encoding]::new($false))
           $started = $false
-          for ($i = 0; $i -lt 60; $i++) {
-            $out = (Get-Content daemon.log -Raw -ErrorAction SilentlyContinue) + (Get-Content daemon.err -Raw -ErrorAction SilentlyContinue)
-            if ($out -match 'task started') {
-              $started = $true
-              break
+          $code = 1
+          try {
+            $outTask = $p.StandardOutput.ReadLineAsync()
+            $errTask = $p.StandardError.ReadLineAsync()
+            $waitList = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+            $waitList.Add($outTask)
+            $waitList.Add($errTask)
+            $deadline = [DateTime]::UtcNow.AddSeconds(300)
+            while ($true) {
+              if ($waitList.Count -gt 0) {
+                $index = [System.Threading.Tasks.Task]::WaitAny($waitList.ToArray(), 500)
+                if ($index -ge 0) {
+                  $task = $waitList[$index]
+                  $line = $task.Result
+                  if ($null -eq $line) {
+                    $waitList.RemoveAt($index)
+                  } else {
+                    $log.WriteLine($line)
+                    $log.Flush()
+                    if ($line -match 'task started') {
+                      $started = $true
+                    }
+                    if ($task -eq $outTask) {
+                      $outTask = $p.StandardOutput.ReadLineAsync()
+                      $waitList[$index] = $outTask
+                    } else {
+                      $errTask = $p.StandardError.ReadLineAsync()
+                      $waitList[$index] = $errTask
+                    }
+                  }
+                }
+              } else {
+                Start-Sleep -Milliseconds 500
+              }
+              if ($p.HasExited) {
+                $drainDeadline = [DateTime]::UtcNow.AddSeconds(2)
+                while ($waitList.Count -gt 0 -and [DateTime]::UtcNow -lt $drainDeadline) {
+                  $index = [System.Threading.Tasks.Task]::WaitAny($waitList.ToArray(), 100)
+                  if ($index -lt 0) {
+                    continue
+                  }
+                  $task = $waitList[$index]
+                  $line = $task.Result
+                  if ($null -eq $line) {
+                    $waitList.RemoveAt($index)
+                  } else {
+                    $log.WriteLine($line)
+                    $log.Flush()
+                    if ($line -match 'task started') {
+                      $started = $true
+                    }
+                    if ($task -eq $outTask) {
+                      $outTask = $p.StandardOutput.ReadLineAsync()
+                      $waitList[$index] = $outTask
+                    } else {
+                      $errTask = $p.StandardError.ReadLineAsync()
+                      $waitList[$index] = $errTask
+                    }
+                  }
+                }
+                break
+              }
+              if (-not $started -and [DateTime]::UtcNow -ge $deadline) {
+                try {
+                  $p.Kill($true)
+                } catch {
+                }
+                $p.WaitForExit()
+                $log.Flush()
+                $log.Dispose()
+                $log = $null
+                Get-Content -LiteralPath $logPath -Tail 50
+                Write-Error 'runner did not pick up a task within 300s'
+                exit 1
+              }
             }
-            if ($p.HasExited) {
-              break
+            $p.WaitForExit()
+            $code = $p.ExitCode
+          } finally {
+            if ($null -ne $log) {
+              $log.Dispose()
             }
-            Start-Sleep -Seconds 5
+            if ($null -ne $p) {
+              $p.Dispose()
+            }
           }
           if (-not $started) {
-            $out = (Get-Content daemon.log -Raw -ErrorAction SilentlyContinue) + (Get-Content daemon.err -Raw -ErrorAction SilentlyContinue)
-            if ($out -match 'task started') {
-              $started = $true
-            }
+            Get-Content -LiteralPath $logPath -Tail 50
           }
-          if (-not $started -and -not $p.HasExited) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            Write-Host $out
-            Write-Error 'runner did not pick up a task within 300s'
-            exit 1
+          if ($code -ne 0) {
+            exit $code
           }
-          if (-not $started) {
-            Write-Host $out
-          }
-          $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
 
       - name: Deregister unfetched runner
-        if: always() && runner.os != 'Windows'
+        if: always() && steps.validate.outcome == 'success' && runner.os != 'Windows'
         shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
@@ -271,7 +354,7 @@ jobs:
           fi
 
       - name: Deregister unfetched runner (Windows)
-        if: always() && runner.os == 'Windows'
+        if: always() && steps.validate.outcome == 'success' && runner.os == 'Windows'
         shell: pwsh
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}

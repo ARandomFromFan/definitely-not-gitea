@@ -38,12 +38,14 @@ Set these under **Settings → Secrets and variables → Actions**:
   from the bridge's map can land a job on a GitHub VM through this repo.
 - `runner_os` must be `ubuntu-24.04`, `windows-latest` or `macos-latest`, and
   `gitea_label` must match `[A-Za-z0-9._-]+`. The workflow rejects anything else before
-  downloading or registering anything.
-- Register, daemon and deregister steps use `bash` on Linux/macOS and `pwsh` on Windows;
-  the runner binary is verified against its published SHA-256 on every OS.
+  downloading, registering or deregistering anything.
+- Register, daemon and deregister steps use `bash` on Linux/macOS and `pwsh` on Windows.
+  The config step uses `umask 077` on Unix and an explicit `icacls` ACL on Windows; the
+  runner binary is verified against its published SHA-256 on every OS.
 - Jobs run in host mode on the GitHub VM, so their steps can read `runner.yml` and the
   cache secret. Treat any job that runs on these labels as trusted with `CACHE_SECRET`.
-- Jobs can also reach `GITEA_ADMIN_TOKEN`: on Linux, passwordless `sudo` lets them read the
-  runner process's memory or replace tools such as `/usr/bin/curl` or `jq` before the
-  `if: always()` cleanup step runs with the token in its env. Treat any job on these labels
-  as trusted with `GITEA_ADMIN_TOKEN` too.
+- Jobs can also reach `GITEA_ADMIN_TOKEN` on every OS: Ubuntu and macOS GitHub runners
+  give jobs passwordless `sudo`, Windows runners run as administrator, and `gitea-runner`
+  lives in the user-writable `$RUNNER_TEMP/bin` directory before the `if: always()`
+  deregister step runs with `GITEA_ADMIN_TOKEN` in its environment. Treat any job on these
+  labels as trusted with `GITEA_ADMIN_TOKEN` too.
