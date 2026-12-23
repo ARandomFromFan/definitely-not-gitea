@@ -25,6 +25,11 @@ on:
         required: false
         default: ubuntu-24.04
         type: string
+      runner_flavor:
+        description: Runner implementation to install (gitea or forgejo)
+        required: false
+        default: forgejo
+        type: string
 
 jobs:
   run:
@@ -39,6 +44,7 @@ jobs:
           GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
           GITEA_LABEL: ${{ inputs.gitea_label }}
           TARGET_RUNNER_OS: ${{ inputs.runner_os }}
+          RUNNER_FLAVOR: ${{ inputs.runner_flavor }}
         run: |
           set -euo pipefail
           for value in "$GITEA_JOB" "$GITEA_ATTEMPT"; do
@@ -56,13 +62,24 @@ jobs:
               exit 1
               ;;
           esac
+          case "$RUNNER_FLAVOR" in
+            gitea|forgejo) ;;
+            *)
+              echo "unsupported runner_flavor: $RUNNER_FLAVOR" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RUNNER_FLAVOR" = "forgejo" ] && [ "$TARGET_RUNNER_OS" != "ubuntu-24.04" ]; then
+            echo "forgejo-runner requires runner_os ubuntu-24.04 (official releases are Linux-only)" >&2
+            exit 1
+          fi
           if [[ ! "$GITEA_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "invalid gitea_label: $GITEA_LABEL" >&2
             exit 1
           fi
 
       - name: Install gitea-runner (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.runner_flavor != 'forgejo'
         shell: bash
         run: |
           set -euo pipefail
@@ -75,6 +92,22 @@ jobs:
             gitea-runner-6.2.0-linux-amd64.xz | sha256sum -c -
           xz -d gitea-runner-6.2.0-linux-amd64.xz
           install -m 0755 gitea-runner-6.2.0-linux-amd64 "$bin/gitea-runner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install forgejo-runner (Linux)
+        if: runner.os == 'Linux' && inputs.runner_flavor == 'forgejo'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o forgejo-runner-13.3.0-linux-amd64.xz \
+            https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64.xz
+          printf '%s  %s\n' \
+            47f061e07a783f9e7f324b510616ef0d8fe74a69acf60b48be1d27284a2383aa \
+            forgejo-runner-13.3.0-linux-amd64.xz | sha256sum -c -
+          xz -d forgejo-runner-13.3.0-linux-amd64.xz
+          install -m 0755 forgejo-runner-13.3.0-linux-amd64 "$bin/forgejo-runner"
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: Install gitea-runner (macOS)
@@ -118,10 +151,16 @@ jobs:
           CACHE_SECRET: ${{ secrets.CACHE_SECRET }}
           CACHE_URL: ${{ secrets.CACHE_URL }}
           GITEA_URL: ${{ secrets.GITEA_URL }}
+          RUNNER_FLAVOR: ${{ inputs.runner_flavor }}
         run: |
           set -euo pipefail
           test -n "$GITEA_URL"
           test -n "$CACHE_URL"
+          if [ "$RUNNER_FLAVOR" = "forgejo" ]; then
+            cache_secret_key=secret
+          else
+            cache_secret_key=external_secret
+          fi
           umask 077
           cat > runner.yml <<EOF
           log:
@@ -132,7 +171,7 @@ jobs:
             fetch_timeout: 30s
           cache:
             external_server: "${CACHE_URL%/}"
-            external_secret: "$CACHE_SECRET"
+            ${cache_secret_key}: "$CACHE_SECRET"
           EOF
           chmod 600 runner.yml || true
 
@@ -145,8 +184,47 @@ jobs:
           & icacls.exe runner.yml /inheritance:r /grant:r "${me}:F"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Register ephemeral runner (Forgejo)
+        if: runner.os == 'Linux' && inputs.runner_flavor == 'forgejo'
+        shell: bash
+        env:
+          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_JOB: ${{ inputs.gitea_job }}
+          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
+          GITEA_LABEL: ${{ inputs.gitea_label }}
+        run: |
+          set -euo pipefail
+          url="${GITEA_URL%/}"
+          name="gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}"
+          body=$(jq -nc --arg name "$name" '{name: $name, ephemeral: true}')
+          response=$(curl -fsS -X POST \
+            -H "Authorization: token $GITEA_ADMIN_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data "$body" \
+            "$url/api/v1/admin/actions/runners")
+          token=$(jq -r '.token // empty' <<<"$response")
+          if [ -n "$token" ]; then echo "::add-mask::$token"; fi
+          id=$(jq -r '.id // empty' <<<"$response")
+          uuid=$(jq -r '.uuid // empty' <<<"$response")
+          test -n "$id"
+          umask 077
+          # The runner exists once the POST succeeds: write .runner before the
+          # remaining checks so the always() deregister step can still delete it.
+          jq -n \
+            --argjson id "$id" \
+            --arg uuid "$uuid" \
+            --arg name "$name" \
+            --arg token "$token" \
+            --arg address "$url" \
+            --arg label "${GITEA_LABEL}:host" \
+            '{WARNING: "This file is automatically generated by forgejo-runner.", id: $id, uuid: $uuid, name: $name, token: $token, address: $address, labels: [$label]}' \
+            > .runner
+          test -n "$uuid"
+          test -n "$token"
+
       - name: Register ephemeral runner
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && inputs.runner_flavor != 'forgejo'
         shell: bash
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
@@ -170,7 +248,7 @@ jobs:
             --labels "$GITEA_LABEL"
 
       - name: Register ephemeral runner (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.runner_flavor != 'forgejo'
         shell: pwsh
         env:
           GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
@@ -199,12 +277,21 @@ jobs:
       - name: Run ephemeral runner
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          RUNNER_FLAVOR: ${{ inputs.runner_flavor }}
         run: |
-          gitea-runner -c runner.yml daemon > daemon.log 2>&1 &
+          if [ "$RUNNER_FLAVOR" = "forgejo" ]; then
+            runner_cmd=(forgejo-runner -c runner.yml one-job --wait)
+            started_pattern='successfully fetched one task'
+          else
+            runner_cmd=(gitea-runner -c runner.yml daemon)
+            started_pattern='task started'
+          fi
+          "${runner_cmd[@]}" > daemon.log 2>&1 &
           pid=$!
           started=0
           for _ in $(seq 1 60); do
-            if grep -q 'task started' daemon.log; then
+            if grep -q "$started_pattern" daemon.log; then
               started=1
               break
             fi
@@ -216,7 +303,7 @@ jobs:
           if [ "$started" = 0 ] && kill -0 "$pid" 2>/dev/null; then
             # One last look before killing: a task can start between the poll
             # and the kill.
-            if grep -q 'task started' daemon.log; then
+            if grep -q "$started_pattern" daemon.log; then
               started=1
             else
               kill "$pid" 2>/dev/null || true
@@ -353,9 +440,16 @@ jobs:
           if [ -f .runner ]; then
             id=$(jq -r '.id' .runner)
             if [ -n "$id" ] && [ "$id" != "null" ]; then
-              curl -fsS -X DELETE \
+              status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
                 -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-                "${GITEA_URL%/}/api/v1/admin/actions/runners/$id"
+                "${GITEA_URL%/}/api/v1/admin/actions/runners/$id")
+              case "$status" in
+                2??|404) ;;
+                *)
+                  echo "failed to deregister runner $id: HTTP $status" >&2
+                  exit 1
+                  ;;
+              esac
             fi
           fi
 
