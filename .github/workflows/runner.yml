@@ -1,22 +1,36 @@
-name: gitea-runner
+name: forgejo-runner
 
-run-name: gitea job ${{ inputs.gitea_job }}
+run-name: forgejo job ${{ inputs.forgejo_job || inputs.gitea_job }}
 
 permissions: {}
 
 on:
   workflow_dispatch:
     inputs:
+      forgejo_attempt:
+        description: Forgejo job run attempt from the webhook bridge
+        required: false
+        type: string
+      forgejo_job:
+        description: Forgejo job id from the webhook bridge
+        required: false
+        type: string
+      # No default, so an empty value falls through to gitea_label.
+      forgejo_label:
+        description: Forgejo runner label to register
+        required: false
+        type: string
+      # Old names, still sent by bridges from before the rename; drop them later.
       gitea_attempt:
-        description: Gitea job run attempt from the webhook bridge
-        required: true
+        description: Old name of forgejo_attempt
+        required: false
         type: string
       gitea_job:
-        description: Gitea job id from the webhook bridge
-        required: true
+        description: Old name of forgejo_job
+        required: false
         type: string
       gitea_label:
-        description: Gitea runner label to register
+        description: Old name of forgejo_label
         required: false
         default: github-hosted
         type: string
@@ -40,14 +54,14 @@ jobs:
         id: validate
         shell: bash
         env:
-          GITEA_JOB: ${{ inputs.gitea_job }}
-          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
-          GITEA_LABEL: ${{ inputs.gitea_label }}
+          FORGEJO_JOB: ${{ inputs.forgejo_job || inputs.gitea_job }}
+          FORGEJO_ATTEMPT: ${{ inputs.forgejo_attempt || inputs.gitea_attempt }}
+          FORGEJO_LABEL: ${{ inputs.forgejo_label || inputs.gitea_label }}
           TARGET_RUNNER_OS: ${{ inputs.runner_os }}
           RUNNER_FLAVOR: ${{ inputs.runner_flavor }}
         run: |
           set -euo pipefail
-          for value in "$GITEA_JOB" "$GITEA_ATTEMPT"; do
+          for value in "$FORGEJO_JOB" "$FORGEJO_ATTEMPT"; do
             case "$value" in
               ''|*[!0-9]*)
                 echo "input is not a numeric string: $value" >&2
@@ -73,8 +87,8 @@ jobs:
             echo "forgejo-runner requires runner_os ubuntu-24.04 (official releases are Linux-only)" >&2
             exit 1
           fi
-          if [[ ! "$GITEA_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "invalid gitea_label: $GITEA_LABEL" >&2
+          if [[ ! "$FORGEJO_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid forgejo_label: $FORGEJO_LABEL" >&2
             exit 1
           fi
 
@@ -150,11 +164,11 @@ jobs:
         env:
           CACHE_SECRET: ${{ secrets.CACHE_SECRET }}
           CACHE_URL: ${{ secrets.CACHE_URL }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
           RUNNER_FLAVOR: ${{ inputs.runner_flavor }}
         run: |
           set -euo pipefail
-          test -n "$GITEA_URL"
+          test -n "$FORGEJO_URL"
           test -n "$CACHE_URL"
           if [ "$RUNNER_FLAVOR" = "forgejo" ]; then
             cache_secret_key=secret
@@ -167,7 +181,7 @@ jobs:
             level: info
           runner:
             timeout: 6h
-            # 5s default drops a task Gitea already assigned, orphaning the job.
+            # 5s default drops a task Forgejo already assigned, orphaning the job.
             fetch_timeout: 30s
           cache:
             external_server: "${CACHE_URL%/}"
@@ -188,18 +202,18 @@ jobs:
         if: runner.os == 'Linux' && inputs.runner_flavor == 'forgejo'
         shell: bash
         env:
-          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
-          GITEA_JOB: ${{ inputs.gitea_job }}
-          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
-          GITEA_LABEL: ${{ inputs.gitea_label }}
+          FORGEJO_ADMIN_TOKEN: ${{ secrets.FORGEJO_ADMIN_TOKEN || secrets.GITEA_ADMIN_TOKEN }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
+          FORGEJO_JOB: ${{ inputs.forgejo_job || inputs.gitea_job }}
+          FORGEJO_ATTEMPT: ${{ inputs.forgejo_attempt || inputs.gitea_attempt }}
+          FORGEJO_LABEL: ${{ inputs.forgejo_label || inputs.gitea_label }}
         run: |
           set -euo pipefail
-          url="${GITEA_URL%/}"
-          name="gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}"
+          url="${FORGEJO_URL%/}"
+          name="forgejo-${FORGEJO_JOB}-${FORGEJO_ATTEMPT}-${GITHUB_RUN_ID}"
           body=$(jq -nc --arg name "$name" '{name: $name, ephemeral: true}')
           response=$(curl -fsS -X POST \
-            -H "Authorization: token $GITEA_ADMIN_TOKEN" \
+            -H "Authorization: token $FORGEJO_ADMIN_TOKEN" \
             -H "Content-Type: application/json" \
             --data "$body" \
             "$url/api/v1/admin/actions/runners")
@@ -217,7 +231,7 @@ jobs:
             --arg name "$name" \
             --arg token "$token" \
             --arg address "$url" \
-            --arg label "${GITEA_LABEL}:host" \
+            --arg label "${FORGEJO_LABEL}:host" \
             '{WARNING: "This file is automatically generated by forgejo-runner.", id: $id, uuid: $uuid, name: $name, token: $token, address: $address, labels: [$label]}' \
             > .runner
           test -n "$uuid"
@@ -227,41 +241,41 @@ jobs:
         if: runner.os != 'Windows' && inputs.runner_flavor != 'forgejo'
         shell: bash
         env:
-          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
-          GITEA_JOB: ${{ inputs.gitea_job }}
-          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
-          GITEA_LABEL: ${{ inputs.gitea_label }}
+          FORGEJO_ADMIN_TOKEN: ${{ secrets.FORGEJO_ADMIN_TOKEN || secrets.GITEA_ADMIN_TOKEN }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
+          FORGEJO_JOB: ${{ inputs.forgejo_job || inputs.gitea_job }}
+          FORGEJO_ATTEMPT: ${{ inputs.forgejo_attempt || inputs.gitea_attempt }}
+          FORGEJO_LABEL: ${{ inputs.forgejo_label || inputs.gitea_label }}
         run: |
           set -euo pipefail
           token=$(curl -fsS -X POST \
-            -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-            "${GITEA_URL%/}/api/v1/admin/actions/runners/registration-token" \
+            -H "Authorization: token $FORGEJO_ADMIN_TOKEN" \
+            "${FORGEJO_URL%/}/api/v1/admin/actions/runners/registration-token" \
             | jq -r '.token')
           test -n "$token"
           test "$token" != "null"
           echo "::add-mask::$token"
           gitea-runner -c runner.yml register --no-interactive --ephemeral \
-            --instance "${GITEA_URL%/}" \
+            --instance "${FORGEJO_URL%/}" \
             --token "$token" \
-            --name "gitea-${GITEA_JOB}-${GITEA_ATTEMPT}-${GITHUB_RUN_ID}" \
-            --labels "$GITEA_LABEL"
+            --name "forgejo-${FORGEJO_JOB}-${FORGEJO_ATTEMPT}-${GITHUB_RUN_ID}" \
+            --labels "$FORGEJO_LABEL"
 
       - name: Register ephemeral runner (Windows)
         if: runner.os == 'Windows' && inputs.runner_flavor != 'forgejo'
         shell: pwsh
         env:
-          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
-          GITEA_JOB: ${{ inputs.gitea_job }}
-          GITEA_ATTEMPT: ${{ inputs.gitea_attempt }}
-          GITEA_LABEL: ${{ inputs.gitea_label }}
+          FORGEJO_ADMIN_TOKEN: ${{ secrets.FORGEJO_ADMIN_TOKEN || secrets.GITEA_ADMIN_TOKEN }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
+          FORGEJO_JOB: ${{ inputs.forgejo_job || inputs.gitea_job }}
+          FORGEJO_ATTEMPT: ${{ inputs.forgejo_attempt || inputs.gitea_attempt }}
+          FORGEJO_LABEL: ${{ inputs.forgejo_label || inputs.gitea_label }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $base = $env:GITEA_URL.TrimEnd('/')
+          $base = $env:FORGEJO_URL.TrimEnd('/')
           $token = (Invoke-RestMethod -Method Post `
             -Uri "$base/api/v1/admin/actions/runners/registration-token" `
-            -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }).token
+            -Headers @{ Authorization = "token $($env:FORGEJO_ADMIN_TOKEN)" }).token
           if (-not $token -or $token -eq 'null') {
             Write-Error 'no registration token'
             exit 1
@@ -270,8 +284,8 @@ jobs:
           & gitea-runner -c runner.yml register --no-interactive --ephemeral `
             --instance $base `
             --token $token `
-            --name "gitea-$($env:GITEA_JOB)-$($env:GITEA_ATTEMPT)-$($env:GITHUB_RUN_ID)" `
-            --labels $env:GITEA_LABEL
+            --name "forgejo-$($env:FORGEJO_JOB)-$($env:FORGEJO_ATTEMPT)-$($env:GITHUB_RUN_ID)" `
+            --labels $env:FORGEJO_LABEL
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run ephemeral runner
@@ -434,15 +448,15 @@ jobs:
         if: always() && steps.validate.outcome == 'success' && runner.os != 'Windows'
         shell: bash
         env:
-          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
+          FORGEJO_ADMIN_TOKEN: ${{ secrets.FORGEJO_ADMIN_TOKEN || secrets.GITEA_ADMIN_TOKEN }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
         run: |
           if [ -f .runner ]; then
             id=$(jq -r '.id' .runner)
             if [ -n "$id" ] && [ "$id" != "null" ]; then
               status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
-                -H "Authorization: token $GITEA_ADMIN_TOKEN" \
-                "${GITEA_URL%/}/api/v1/admin/actions/runners/$id")
+                -H "Authorization: token $FORGEJO_ADMIN_TOKEN" \
+                "${FORGEJO_URL%/}/api/v1/admin/actions/runners/$id")
               case "$status" in
                 2??|404) ;;
                 *)
@@ -457,15 +471,15 @@ jobs:
         if: always() && steps.validate.outcome == 'success' && runner.os == 'Windows'
         shell: pwsh
         env:
-          GITEA_ADMIN_TOKEN: ${{ secrets.GITEA_ADMIN_TOKEN }}
-          GITEA_URL: ${{ secrets.GITEA_URL }}
+          FORGEJO_ADMIN_TOKEN: ${{ secrets.FORGEJO_ADMIN_TOKEN || secrets.GITEA_ADMIN_TOKEN }}
+          FORGEJO_URL: ${{ secrets.FORGEJO_URL || secrets.GITEA_URL }}
         run: |
           if (Test-Path .runner) {
             $id = (Get-Content .runner -Raw | ConvertFrom-Json).id
             if ($id) {
-              $base = $env:GITEA_URL.TrimEnd('/')
+              $base = $env:FORGEJO_URL.TrimEnd('/')
               Invoke-RestMethod -Method Delete `
                 -Uri "$base/api/v1/admin/actions/runners/$id" `
-                -Headers @{ Authorization = "token $($env:GITEA_ADMIN_TOKEN)" }
+                -Headers @{ Authorization = "token $($env:FORGEJO_ADMIN_TOKEN)" }
             }
           }
