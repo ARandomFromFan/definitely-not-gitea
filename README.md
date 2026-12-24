@@ -31,7 +31,7 @@ Set these under **Settings → Secrets and variables → Actions**:
 
 The secret names are the same for both flavors. Until `FORGEJO_URL` and
 `FORGEJO_ADMIN_TOKEN` are set, the workflow falls back to the old `GITEA_URL` and
-`FORGEJO_ADMIN_TOKEN` secrets.
+`GITEA_ADMIN_TOKEN` secrets.
 
 ## Inputs
 
