@@ -248,7 +248,7 @@ jobs:
           FORGEJO_LABEL: ${{ inputs.forgejo_label || inputs.gitea_label }}
         run: |
           set -euo pipefail
-          token=$(curl -fsS -X POST \
+          token=$(curl -fsS \
             -H "Authorization: token $FORGEJO_ADMIN_TOKEN" \
             "${FORGEJO_URL%/}/api/v1/admin/actions/runners/registration-token" \
             | jq -r '.token')
@@ -273,7 +273,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $base = $env:FORGEJO_URL.TrimEnd('/')
-          $token = (Invoke-RestMethod -Method Post `
+          $token = (Invoke-RestMethod -Method Get `
             -Uri "$base/api/v1/admin/actions/runners/registration-token" `
             -Headers @{ Authorization = "token $($env:FORGEJO_ADMIN_TOKEN)" }).token
           if (-not $token -or $token -eq 'null') {
